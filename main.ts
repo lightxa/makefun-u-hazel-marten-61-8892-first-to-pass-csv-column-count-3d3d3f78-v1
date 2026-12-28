@@ -1,50 +1,89 @@
-// CSV column count: one pass over the raw bytes.
-//
-// Per line, the field count is 1 + the number of commas outside double
-// quotes. A double quote toggles the in-quotes flag wherever it stands,
-// except that a double quote immediately followed by another double quote
-// while in quotes consumes both as a literal and leaves the flag on.
-// Lines end only at LF (0x0A); the flag resets at each line end. Only the
-// bytes 0x2C (comma), 0x22 (quote) and 0x0A (LF) matter, so the input is
-// scanned as bytes and never decoded: NUL, BOM and multibyte sequences
-// pass through as ordinary bytes.
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+const fs = require("fs");
+const path = require("path");
 
-const name = readdirSync("/input").find((entry) => entry.endsWith(".in"));
-const id = name.slice(0, -3);
-const buf = readFileSync("/input/" + name);
-const n = buf.length;
+function processBuffer(buf) {
+  const n = buf.length;
+  // Worst case output: each input byte can be an LF producing "1\n",
+  // plus one final segment. 2*n + 16 bytes is always enough because
+  // a line with k commas needs at least k input bytes and its count
+  // has far fewer digits than k for any k that could overflow this.
+  const out = Buffer.allocUnsafe(2 * n + 16);
+  let o = 0;
+  let commas = 0;
+  let inQuotes = false;
+  let lineHasBytes = false;
 
-const counts = [];
-let commas = 0;
-let inQuotes = false;
-let lineStart = 0;
-
-for (let i = 0; i < n; i++) {
-  const b = buf[i];
-  if (b === 0x0a) {
-    counts.push(commas + 1);
-    commas = 0;
-    inQuotes = false;
-    lineStart = i + 1;
-  } else if (b === 0x22) {
-    if (inQuotes && i + 1 < n && buf[i + 1] === 0x22) {
-      i++; // escaped quote: consume the pair, flag stays on
-    } else {
-      inQuotes = !inQuotes;
+  function emit() {
+    let value = commas + 1;
+    if (value < 10) {
+      // Fast path: the overwhelmingly common single digit count.
+      out[o++] = 48 + value;
+      out[o++] = 10; // LF
+      return;
     }
-  } else if (b === 0x2c && !inQuotes) {
-    commas++;
+    // Write decimal digits without allocating strings.
+    let digits = 1;
+    let t = value;
+    while (t >= 10) {
+      t = (t / 10) | 0;
+      digits++;
+    }
+    let pos = o + digits;
+    out[pos] = 10; // LF
+    while (value >= 10) {
+      const q = (value / 10) | 0;
+      out[--pos] = 48 + (value - q * 10);
+      value = q;
+    }
+    out[--pos] = 48 + value;
+    o += digits + 1;
+  }
+
+  for (let i = 0; i < n; i++) {
+    const b = buf[i];
+    if (b === 10) {
+      // LF ends the line; quote state resets for the next line.
+      emit();
+      commas = 0;
+      inQuotes = false;
+      lineHasBytes = false;
+    } else if (b === 34) {
+      lineHasBytes = true;
+      if (inQuotes && i + 1 < n && buf[i + 1] === 34) {
+        // Escaped quote inside quotes: consume both, stay inside.
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (b === 44) {
+      lineHasBytes = true;
+      if (!inQuotes) commas++;
+    } else {
+      // All other bytes are meaningless for counting, but their
+      // presence still makes this an unterminated final line.
+      lineHasBytes = true;
+    }
+  }
+  // A trailing LF terminates the last line and adds no extra line.
+  // An unterminated final line still counts, and a completely empty
+  // file is one final empty line.
+  if (lineHasBytes || n === 0) emit();
+  return out.subarray(0, o);
+}
+
+function main() {
+  const inputDir = "/input";
+  const outputDir = "/output";
+  const entries = fs.readdirSync(inputDir).filter((name) => name.endsWith(".in"));
+  entries.sort();
+  if (entries.length === 0) return;
+  fs.mkdirSync(outputDir, { recursive: true });
+  for (const name of entries) {
+    const id = name.slice(0, -3);
+    const data = fs.readFileSync(path.join(inputDir, name));
+    const result = processBuffer(data);
+    fs.writeFileSync(path.join(outputDir, id + ".out"), result);
   }
 }
 
-// The spec ends every line with LF, so this only fires on a final line
-// without one; count it rather than dropping it.
-if (lineStart < n) {
-  counts.push(commas + 1);
-}
-
-writeFileSync(
-  "/output/" + id + ".out",
-  counts.length === 0 ? "" : counts.join("\n") + "\n",
-);
+main();
